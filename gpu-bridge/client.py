@@ -400,6 +400,9 @@ def cmd_monitor(args):
         else:
             print(f"\n  No running tasks")
 
+        idle_state = "running" if data.get("idle_workload_running") else "stopped"
+        print(f"  Idle workload: {idle_state}")
+
         print()
         return True
 

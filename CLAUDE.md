@@ -148,7 +148,7 @@ wait --all
 
 ### daemon.py
 
-**Startup**: `python gpu-bridge/daemon.py [--max-workers=N] [--node-id=<machine-device-runtime>]`
+**Startup**: `python gpu-bridge/daemon.py [--max-workers=N] [--node-id=<machine-device-runtime>] [--idle-gpu-burn | --idle-command <cmd>]`
 **Shutdown**: `python gpu-bridge/daemon.py --node-id=<node_id> --stop` or send SIGTERM/SIGINT
 
 Key behaviors:
@@ -159,6 +159,24 @@ Key behaviors:
 - **Cancellation detection**: Each worker thread polls `meta.json` every second. When `status == "cancelled"` is detected: SIGTERM → wait 5s → SIGKILL
 - **Monitor thread**: A background thread runs `monitor_loop()`, collecting GPU stats (via `nvidia-smi`), system load (`os.getloadavg()`), and memory info (`/proc/meminfo`) every 5 seconds. Written atomically to `monitor.json`
 - **History**: After each task completes, a JSON record is appended to `logs/history.jsonl` under a thread lock
+
+### Idle Workload
+
+A daemon can keep GPU utilization high while the node is idle. Enable it explicitly with `--idle-gpu-burn` for the built-in PyTorch CUDA matmul loop, or `--idle-command "<cmd>"` for a custom long-running command.
+
+Behavior:
+- Starts only when this node has no accepted pending/running tasks.
+- Stops before starting any real task targeted to this node.
+- Restarts after all real tasks on this node finish.
+- Runs in its own process group and is terminated with SIGTERM, then SIGKILL if needed.
+- Writes logs to `gpu-bridge/nodes/<node_id>/idle.log`.
+- Monitor snapshots include `idle_workload_running`; text output shows `Idle workload: running/stopped`.
+
+Example:
+```bash
+python gpu-bridge/daemon.py --node-id=dmodel --max-workers=4 --idle-gpu-burn
+python gpu-bridge/daemon.py --node-id=siirl --max-workers=4 --idle-command "python3 /path/to/idle_gpu.py"
+```
 
 ### Multi-node Routing
 
@@ -243,7 +261,8 @@ Multiple GPU machines can share one `tasks/` queue when each daemon has a unique
       "Cached_kb": 50000000
     }
   },
-  "running_tasks": ["20260401_034156_8ja5qr"]
+  "running_tasks": ["20260401_034156_8ja5qr"],
+  "idle_workload_running": false
 }
 ```
 

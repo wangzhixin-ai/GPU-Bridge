@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -23,6 +24,8 @@ running = True
 active_processes = {}  # task_id -> subprocess.Popen
 lock = threading.Lock()
 history_lock = threading.Lock()
+idle_lock = threading.Lock()
+idle_process = None
 
 
 def validate_node_id(node_id):
@@ -46,6 +49,28 @@ def node_pid_file(node_id):
 def sig_handler(signum, frame):
     global running
     running = False
+
+
+def default_idle_gpu_command():
+    code = """
+import time
+try:
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        print("idle gpu burn: cuda is not available", flush=True)
+        while True:
+            time.sleep(3600)
+    tensors = [torch.randn((4096, 4096), device=f"cuda:{i}") for i in range(torch.cuda.device_count())]
+    print(f"idle gpu burn: running on {len(tensors)} gpu(s)", flush=True)
+    while True:
+        for i, tensor in enumerate(tensors):
+            tensors[i] = tensor @ tensor
+        torch.cuda.synchronize()
+except Exception as exc:
+    print(f"idle gpu burn failed: {exc}", flush=True)
+    time.sleep(3600)
+""".strip()
+    return f"{shlex.quote(sys.executable)} -u -c {shlex.quote(code)}"
 
 
 def read_meta(task_dir):
@@ -89,6 +114,73 @@ def pipe_to_files(pipe, paths):
         pipe.close()
         for f in files:
             f.close()
+
+
+def kill_process_group(proc, grace_seconds=5):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        return
+    deadline = time.time() + grace_seconds
+    while proc.poll() is None and time.time() < deadline:
+        time.sleep(0.1)
+    if proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def start_idle_workload(command, working_dir, node_id):
+    global idle_process
+    if not command:
+        return
+    with idle_lock:
+        if idle_process and idle_process.poll() is None:
+            return
+        idle_dir = node_dir(node_id)
+        idle_dir.mkdir(parents=True, exist_ok=True)
+        idle_log = idle_dir / "idle.log"
+        try:
+            log_file = open(idle_log, "ab")
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                cwd=working_dir,
+                env=os.environ.copy(),
+                start_new_session=True,
+            )
+            log_file.close()
+            idle_process = proc
+            print(f"Started idle workload (PID {proc.pid}).")
+        except Exception as e:
+            idle_process = None
+            with open(idle_log, "ab") as f:
+                f.write(f"Failed to start idle workload: {e}\n".encode())
+
+
+def stop_idle_workload():
+    global idle_process
+    with idle_lock:
+        proc = idle_process
+        idle_process = None
+    if proc and proc.poll() is None:
+        print(f"Stopping idle workload (PID {proc.pid}).")
+        kill_process_group(proc)
+
+
+def idle_running():
+    with idle_lock:
+        return bool(idle_process and idle_process.poll() is None)
 
 
 def append_history(meta, exit_code):
@@ -199,30 +291,11 @@ def execute_task(task_dir, meta, node_id):
         current_meta = read_meta(task_dir)
         if current_meta and current_meta.get("status") == "cancelled":
             cancelled = True
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (OSError, ProcessLookupError):
-                pass
-            # Wait up to 5 seconds for graceful exit
-            for _ in range(50):
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.1)
-            if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (OSError, ProcessLookupError):
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            kill_process_group(proc)
             break
         # Check timeout
         if time.time() > deadline:
-            proc.kill()
-            proc.wait()
+            kill_process_group(proc)
             break
         time.sleep(1)
 
@@ -254,6 +327,7 @@ def monitor_loop(node_id, monitor_file):
                 "gpus": [],
                 "system": {},
                 "running_tasks": [],
+                "idle_workload_running": idle_running(),
             }
 
             # GPU info
@@ -346,6 +420,9 @@ def parse_args():
     parser.add_argument("--max-workers", type=int, default=MAX_WORKERS)
     parser.add_argument("--node-id", default=os.environ.get("GPU_BRIDGE_NODE_ID", "default"))
     parser.add_argument("--accept-untargeted", action="store_true", help="Also run tasks without target_node")
+    parser.add_argument("--idle-command", default=os.environ.get("GPU_BRIDGE_IDLE_COMMAND"), help="Shell command to run while this node has no accepted tasks")
+    parser.add_argument("--idle-gpu-burn", action="store_true", help="Use built-in PyTorch CUDA matmul loop as the idle command")
+    parser.add_argument("--idle-workdir", default=str(BASE_DIR.parent), help="Working directory for idle command")
     parser.add_argument("--stop", action="store_true", help="Stop the daemon for this node id")
     return parser.parse_args()
 
@@ -377,6 +454,10 @@ def main():
         stop_daemon(node_id)
         return
 
+    idle_command = args.idle_command
+    if args.idle_gpu_burn and not idle_command:
+        idle_command = default_idle_gpu_command()
+
     signal.signal(signal.SIGTERM, sig_handler)
     signal.signal(signal.SIGINT, sig_handler)
 
@@ -387,7 +468,8 @@ def main():
 
     print(
         f"Daemon started (node_id={node_id}, PID {os.getpid()}, "
-        f"max_workers={args.max_workers}, accept_untargeted={accept_untargeted})"
+        f"max_workers={args.max_workers}, accept_untargeted={accept_untargeted}, "
+        f"idle_command={'enabled' if idle_command else 'disabled'})"
     )
 
     # Start monitor thread
@@ -401,8 +483,13 @@ def main():
             # Clean finished threads
             workers = [t for t in workers if t.is_alive()]
 
+            pending = get_pending_tasks(node_id, accept_untargeted)
+            if workers or pending:
+                stop_idle_workload()
+            elif idle_command:
+                start_idle_workload(idle_command, args.idle_workdir, node_id)
+
             if len(workers) < args.max_workers:
-                pending = get_pending_tasks(node_id, accept_untargeted)
                 for task_dir, meta in pending:
                     if len(workers) >= args.max_workers:
                         break
@@ -413,12 +500,10 @@ def main():
             time.sleep(POLL_INTERVAL)
     finally:
         print("Daemon shutting down...")
+        stop_idle_workload()
         with lock:
             for proc in active_processes.values():
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                kill_process_group(proc)
         pid_file.unlink(missing_ok=True)
         monitor_file.unlink(missing_ok=True)
         print("Daemon stopped.")

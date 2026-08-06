@@ -11,6 +11,9 @@ GPU-Bridge 可以作为 AI 编程助手的 skill/agent 使用，让 AI 自动在
 # 在 GPU 服务器上；node id 中直接带设备/镜像环境 label
 cd /path/to/GPU-Bridge
 python gpu-bridge/daemon.py --node-id=gpu-a-h200-megatron
+
+# 可选：空闲时自动跑 GPU 利用率任务，有真实任务时自动停止
+python gpu-bridge/daemon.py --node-id=gpu-a-h200-megatron --idle-gpu-burn
 ```
 
 ## Claude Code 配置
@@ -87,6 +90,7 @@ Available subcommands:
 - `logs <task_id>` — View task output
 - `cancel <task_id>` — Cancel a task
 - `monitor --all` — Show online GPU/system node statuses; stale nodes are hidden by default
+- daemon `--idle-gpu-burn` or `--idle-command <cmd>` — Run an idle GPU workload that is stopped before real tasks and restarted afterward
 - `wait --all` — Wait for all tasks to finish
 
 Node ids should include routing labels directly, e.g. `gpu-a-h200-megatron` or `gpu-b-h100-vllm`. When the user asks to run something on the GPU server, use `monitor --all` to inspect online nodes, infer required labels from the task, and submit to a node id containing those labels; ask if no online node id matches.

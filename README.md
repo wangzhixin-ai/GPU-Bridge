@@ -26,6 +26,9 @@ python gpu-bridge/daemon.py --max-workers=8
 python gpu-bridge/daemon.py --node-id=gpu-a-h200-megatron --max-workers=4
 python gpu-bridge/daemon.py --node-id=gpu-b-h100-vllm --max-workers=4
 
+# 空闲时自动运行 GPU 利用率任务，有真实任务时自动停止
+python gpu-bridge/daemon.py --node-id=gpu-a-h200-megatron --idle-gpu-burn
+
 # 停止守护进程
 python gpu-bridge/daemon.py --stop
 python gpu-bridge/daemon.py --node-id=gpu-a-h200-megatron --stop
@@ -123,6 +126,28 @@ python gpu-bridge/client.py wait --all
 python gpu-bridge/client.py wait <id1> <id2> <id3>
 ```
 
+## 空闲 GPU 利用率任务
+
+daemon 可选支持 idle workload：当该节点没有 pending/running 任务时自动启动一个利用率进程；一旦有任务提交到该节点，daemon 会先停止 idle workload，再执行真实任务；真实任务全部结束后自动恢复 idle workload。
+
+```bash
+# 内置 PyTorch CUDA matmul 循环，使用 daemon 当前 Python 环境
+python gpu-bridge/daemon.py --node-id=dmodel --max-workers=4 --idle-gpu-burn
+
+# 或者使用自定义长驻命令
+python gpu-bridge/daemon.py --node-id=siirl --idle-command "python3 /path/to/idle_gpu.py"
+
+# 也可以用环境变量配置
+GPU_BRIDGE_IDLE_COMMAND="python3 /path/to/idle_gpu.py" python gpu-bridge/daemon.py --node-id=siirl
+```
+
+说明：
+
+- `--idle-gpu-burn` 依赖 daemon 所在环境可 `import torch` 且 CUDA 可用。
+- idle workload 以独立进程组运行，任务到来时按 SIGTERM -> SIGKILL 停止。
+- idle 日志写入 `gpu-bridge/nodes/<node_id>/idle.log`。
+- `client.py monitor` 会显示 `Idle workload: running/stopped`，JSON 中对应 `idle_workload_running`。
+
 ## 多机器执行
 
 如果两台 GPU 机器共享同一个 `GPU-Bridge` 目录，不要直接启动两个未区分身份的 daemon。应给每台机器指定唯一 `node_id`，并直接把设备、镜像/运行环境等 label 写进 `node_id`，然后提交任务时用 `--target` 指定目标机器。agent 选择机器时只需要匹配 `node_id` 中的 label，不需要额外维护一套机器能力表。
@@ -191,6 +216,7 @@ python gpu-bridge/client.py monitor --json
   Memory: 88174 / 1031694 MB
 
   Running tasks: 20260401_034156_8ja5qr
+  Idle workload: stopped
 ```
 
 ## 历史记录

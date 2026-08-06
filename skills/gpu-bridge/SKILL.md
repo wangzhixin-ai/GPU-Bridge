@@ -38,6 +38,17 @@ All commands: `python gpu-bridge/client.py <subcommand> [args]`
 - `-w / --workdir`: Working directory on remote server
 - `-N / --target`: Target daemon node id for `run`/`run-script`; `--target-node` for `sync`; node filter for `list`/`history`/`monitor`
 
+## Idle workload
+
+Daemon can optionally run GPU utilization work while idle:
+
+```bash
+python gpu-bridge/daemon.py --node-id=dmodel --max-workers=4 --idle-gpu-burn
+python gpu-bridge/daemon.py --node-id=siirl --max-workers=4 --idle-command "python3 /path/to/idle_gpu.py"
+```
+
+When a real task is submitted to that node, the daemon stops the idle workload before running the task, then restarts it after the node becomes idle again. Check `monitor --all` for `Idle workload: running/stopped`; logs are in `gpu-bridge/nodes/<node_id>/idle.log`.
+
 ## Multi-node routing
 
 Use unique daemon node ids when multiple GPU machines share one queue. Put routing labels directly in the node id, including device and runtime/image labels, so agents can choose by matching labels in the id.
