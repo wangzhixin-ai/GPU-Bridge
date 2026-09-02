@@ -31,6 +31,31 @@ def validate_node_id(node_id):
     return node_id
 
 
+def positive_int(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def add_cluster_request(meta, args):
+    if args.gpus is None:
+        return
+    if meta.get("target_node"):
+        print("Error: --target cannot be combined with --gpus; use --cluster", file=sys.stderr)
+        sys.exit(1)
+    cluster_id = validate_node_id(args.cluster or os.environ.get("GPU_BRIDGE_CLUSTER_ID") or "default")
+    meta.update({
+        "gpu_count": args.gpus,
+        "launcher": args.launcher,
+        "cluster_id": cluster_id,
+        # A currently running compatibility daemon only understands
+        # target_node.  Give cluster tasks a destination it can never own so
+        # it cannot race the cluster coordinator during rolling upgrades.
+        "target_node": f"cluster:{cluster_id}",
+    })
+
+
 def add_target(meta, target):
     target = validate_node_id(target or os.environ.get("GPU_BRIDGE_TARGET_NODE"))
     if target:
@@ -118,6 +143,7 @@ def cmd_run(args):
         "env": {},
     }
     add_target(meta, args.target)
+    add_cluster_request(meta, args)
     create_task(meta)
     print(f"Task submitted: {task_id}")
     if args.follow:
@@ -141,6 +167,7 @@ def cmd_run_script(args):
         "env": {},
     }
     add_target(meta, args.target)
+    add_cluster_request(meta, args)
     create_task(meta, script_content=script_path.read_text())
     print(f"Task submitted: {task_id}")
     if args.follow:
@@ -176,6 +203,10 @@ def cmd_status(args):
     print(f"Status:  {meta['status']}")
     print(f"Target:  {meta.get('target_node', '-')}")
     print(f"Worker:  {meta.get('worker_node', '-')}")
+    if meta.get("gpu_count"):
+        print(f"Cluster: {meta.get('cluster_id', '-')}")
+        print(f"GPUs:    {meta['gpu_count']}")
+        print(f"Launcher: {meta.get('launcher', 'distributed')}")
     print(f"Created: {meta['created_at']}")
     print(f"Command: {meta.get('command', 'N/A')}")
     result_path = TASKS_DIR / args.task_id / "result.json"
@@ -189,30 +220,41 @@ def cmd_status(args):
 def do_follow(task_id):
     task_dir = TASKS_DIR / task_id
     output_path = task_dir / "output.log"
-    pos = 0
+    positions = {}
+
+    def stream_available_logs():
+        paths = []
+        if output_path.exists():
+            paths.append(output_path)
+        cluster_log_root = LOGS_DIR / task_id / "nodes"
+        if cluster_log_root.exists():
+            paths.extend(sorted(cluster_log_root.glob("*/*.log")))
+        for path in paths:
+            pos = positions.get(path, 0)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size <= pos:
+                continue
+            with open(path, "r", errors="replace") as f:
+                f.seek(pos)
+                data = f.read()
+                positions[path] = f.tell()
+            if data:
+                if path != output_path:
+                    relative = path.relative_to(LOGS_DIR / task_id)
+                    print(f"\n--- {relative} ---")
+                sys.stdout.write(data)
+                sys.stdout.flush()
 
     while True:
-        if output_path.exists():
-            size = output_path.stat().st_size
-            if size > pos:
-                with open(output_path, "r") as f:
-                    f.seek(pos)
-                    data = f.read()
-                    if data:
-                        sys.stdout.write(data)
-                        sys.stdout.flush()
-                    pos = f.tell()
+        stream_available_logs()
 
         meta = read_meta(task_id)
         if meta and meta["status"] in ("done", "failed", "cancelled"):
-            # Final read
             time.sleep(0.2)
-            if output_path.exists():
-                with open(output_path, "r") as f:
-                    f.seek(pos)
-                    rest = f.read()
-                    if rest:
-                        sys.stdout.write(rest)
+            stream_available_logs()
             result_path = task_dir / "result.json"
             if result_path.exists():
                 with open(result_path) as f:
@@ -246,6 +288,11 @@ def cmd_logs(args):
             print(stdout_path.read_text(), end="")
         if stderr_path.exists():
             print(stderr_path.read_text(), end="")
+        cluster_log_root = LOGS_DIR / args.task_id / "nodes"
+        if cluster_log_root.exists():
+            for path in sorted(cluster_log_root.glob("*/*.log")):
+                print(f"\n--- {path.relative_to(LOGS_DIR / args.task_id)} ---")
+                print(path.read_text(errors="replace"), end="")
 
 
 def cmd_list(args):
@@ -263,20 +310,23 @@ def cmd_list(args):
             continue
         if args.target and meta.get("target_node") != args.target:
             continue
+        if args.cluster and meta.get("cluster_id") != args.cluster:
+            continue
         tasks.append(meta)
 
     if not tasks:
         print("No tasks found.")
         return
 
-    fmt = "{:<28} {:<10} {:<10} {:<14} {}"
-    print(fmt.format("ID", "TYPE", "STATUS", "TARGET", "COMMAND"))
-    print("-" * 96)
+    fmt = "{:<28} {:<10} {:<10} {:<18} {:<5} {}"
+    print(fmt.format("ID", "TYPE", "STATUS", "DESTINATION", "GPUS", "COMMAND"))
+    print("-" * 110)
     for m in tasks:
         cmd = m.get("command", "")
         if len(cmd) > 30:
             cmd = cmd[:27] + "..."
-        print(fmt.format(m["id"], m["type"], m["status"], m.get("target_node", "-"), cmd))
+        destination = m.get("cluster_id") or m.get("target_node", "-")
+        print(fmt.format(m["id"], m["type"], m["status"], destination, m.get("gpu_count", "-"), cmd))
 
 
 def cmd_cancel(args):
@@ -287,9 +337,14 @@ def cmd_cancel(args):
     if meta["status"] in ("done", "failed", "cancelled"):
         print(f"Task already {meta['status']}")
         return
-    meta["status"] = "cancelled"
-    write_meta(args.task_id, meta)
-    print(f"Task {args.task_id} cancelled.")
+    if meta.get("gpu_count"):
+        request_path = TASKS_DIR / args.task_id / "cancel.request"
+        request_path.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"))
+        print(f"Cancellation requested for task {args.task_id}.")
+    else:
+        meta["status"] = "cancelled"
+        write_meta(args.task_id, meta)
+        print(f"Task {args.task_id} cancelled.")
 
     if args.wait:
         print("Waiting for task to finish...")
@@ -316,7 +371,9 @@ def cmd_clean(args):
         meta = read_meta(d.name)
         if not meta:
             continue
-        if args.all or meta["status"] in ("done", "failed", "cancelled"):
+        terminal = meta["status"] in ("done", "failed", "cancelled")
+        pending = meta["status"] == "pending"
+        if terminal or (args.all and pending):
             shutil.rmtree(d)
             removed += 1
     print(f"Removed {removed} task(s).")
@@ -324,6 +381,11 @@ def cmd_clean(args):
 
 def cmd_monitor(args):
     def monitor_paths():
+        if args.cluster:
+            cluster_nodes = BASE_DIR / "clusters" / validate_node_id(args.cluster) / "nodes"
+            if args.node:
+                return [cluster_nodes / validate_node_id(args.node) / "monitor.json"]
+            return sorted(cluster_nodes.glob("*/monitor.json")) if cluster_nodes.exists() else []
         if args.all:
             node_paths = []
             if NODES_DIR.exists():
@@ -429,25 +491,35 @@ def cmd_monitor(args):
 
 def cmd_history(args):
     history_path = LOGS_DIR / "history.jsonl"
-    if not history_path.exists():
-        print("No history yet.")
-        return
-
     records = []
-    with open(history_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
+    if history_path.exists():
+        with open(history_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+
+    cluster_history_dir = LOGS_DIR / "history"
+    if cluster_history_dir.exists():
+        for path in sorted(cluster_history_dir.glob("*.json")):
             try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
+                with open(path) as f:
+                    records.append(json.load(f))
+            except (OSError, json.JSONDecodeError):
                 continue
 
     if args.status:
         records = [r for r in records if r.get("status") == args.status]
     if args.target:
         records = [r for r in records if r.get("target_node") == args.target]
+    if args.cluster:
+        records = [r for r in records if r.get("cluster_id") == args.cluster]
+
+    records.sort(key=lambda record: record.get("finished_at", ""))
 
     if args.last:
         records = records[-args.last:]
@@ -524,6 +596,9 @@ def main():
     p_run.add_argument("--workdir", "-w", default=None)
     p_run.add_argument("--timeout", "-t", type=int, default=300)
     p_run.add_argument("--target", "-N", default=None, help="Target daemon node id")
+    p_run.add_argument("--gpus", type=positive_int, default=None, help="GPUs requested from a cluster allocation")
+    p_run.add_argument("--cluster", default=None, help="GPU-Bridge cluster id (default: GPU_BRIDGE_CLUSTER_ID or default)")
+    p_run.add_argument("--launcher", choices=("single", "distributed", "per-node"), default="distributed")
     p_run.add_argument("--follow", "-f", action="store_true", help="Follow output")
     p_run.add_argument("--parallel", "-p", action="store_true", help="Hint: parallel submission (no auto-follow)")
     p_run.set_defaults(func=cmd_run)
@@ -533,6 +608,9 @@ def main():
     p_script.add_argument("--workdir", "-w", default=None)
     p_script.add_argument("--timeout", "-t", type=int, default=300)
     p_script.add_argument("--target", "-N", default=None, help="Target daemon node id")
+    p_script.add_argument("--gpus", type=positive_int, default=None, help="GPUs requested from a cluster allocation")
+    p_script.add_argument("--cluster", default=None, help="GPU-Bridge cluster id")
+    p_script.add_argument("--launcher", choices=("single", "distributed", "per-node"), default="distributed")
     p_script.add_argument("--follow", "-f", action="store_true", help="Follow output")
     p_script.add_argument("--parallel", "-p", action="store_true", help="Hint: parallel submission (no auto-follow)")
     p_script.set_defaults(func=cmd_run_script)
@@ -555,6 +633,7 @@ def main():
     p_list = sub.add_parser("list", help="List tasks")
     p_list.add_argument("--status", "-s", default=None)
     p_list.add_argument("--target", "-N", default=None, help="Filter by target daemon node id")
+    p_list.add_argument("--cluster", default=None, help="Filter by GPU-Bridge cluster id")
     p_list.set_defaults(func=cmd_list)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a task")
@@ -568,6 +647,7 @@ def main():
 
     p_monitor = sub.add_parser("monitor", help="Show machine status")
     p_monitor.add_argument("--node", "-N", default=None, help="Show one daemon node")
+    p_monitor.add_argument("--cluster", default=None, help="Show nodes in a GPU-Bridge cluster")
     p_monitor.add_argument("--all", "-a", action="store_true", help="Show all daemon nodes")
     p_monitor.add_argument("--include-stale", action="store_true", help="Include stale/offline node monitors")
     p_monitor.add_argument("--ttl", type=int, default=DEFAULT_MONITOR_TTL, help="Online TTL in seconds")
@@ -579,6 +659,7 @@ def main():
     p_history.add_argument("--last", "-n", type=int, default=None, help="Show last N entries")
     p_history.add_argument("--status", "-s", default=None, help="Filter by status")
     p_history.add_argument("--target", "-N", default=None, help="Filter by target daemon node id")
+    p_history.add_argument("--cluster", default=None, help="Filter by GPU-Bridge cluster id")
     p_history.add_argument("--json", action="store_true", help="Output as JSON lines")
     p_history.set_defaults(func=cmd_history)
 

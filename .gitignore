@@ -2,6 +2,7 @@
 gpu-bridge/tasks/
 gpu-bridge/logs/
 gpu-bridge/nodes/
+gpu-bridge/clusters/
 gpu-bridge/daemon.pid
 gpu-bridge/monitor.json
 __pycache__/

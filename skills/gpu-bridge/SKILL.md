@@ -18,8 +18,8 @@ All commands: `python gpu-bridge/client.py <subcommand> [args]`
 
 | Command | Usage | Description |
 |---------|-------|-------------|
-| `run` | `run "<cmd>" [-f] [-p] [-w dir] [-t sec] [-N node]` | Execute shell command |
-| `run-script` | `run-script <file.py> [-f] [-p] [-w dir] [-t sec] [-N node]` | Execute Python script |
+| `run` | `run "<cmd>" [-f] [-p] [-w dir] [-t sec] [-N node] [--gpus N --cluster id]` | Execute shell command |
+| `run-script` | `run-script <file.py> [-f] [-p] [-w dir] [-t sec] [-N node] [--gpus N --cluster id]` | Execute Python script |
 | `sync` | `sync <src...> <target> [-N node]` | Copy files to remote server |
 | `status` | `status <task_id>` | Show task details |
 | `logs` | `logs <task_id> [-f]` | View task output |
@@ -37,6 +37,28 @@ All commands: `python gpu-bridge/client.py <subcommand> [args]`
 - `-t / --timeout`: Timeout in seconds (default: 300)
 - `-w / --workdir`: Working directory on remote server
 - `-N / --target`: Target daemon node id for `run`/`run-script`; `--target-node` for `sync`; node filter for `list`/`history`/`monitor`
+- `--gpus N --cluster ID`: Request GPUs from a multi-node allocation cluster
+- `--launcher distributed|single|per-node`: Select cluster process launch semantics
+
+## Allocation clusters
+
+An allocation cluster reserves GPUs across one or more machines and runs at most one user task at a time. Start one coordinator and one agent per node (the coordinator is also an agent):
+
+```bash
+python gpu-bridge/daemon.py --cluster-id=alloc-123 --node-id=node-0 --coordinator --advertise-address=node-0
+python gpu-bridge/daemon.py --cluster-id=alloc-123 --node-id=node-1 --advertise-address=node-1
+python gpu-bridge/client.py run "python train.py" --cluster alloc-123 --gpus 16 --launcher distributed -f
+```
+
+The daemon treats its inherited `CUDA_VISIBLE_DEVICES` as the allocation boundary. In `distributed` mode it starts one process per selected GPU and provides the standard distributed rank environment variables. Use `single` only when all requested GPUs fit on one node; use `per-node` for commands that launch their own local workers.
+
+For a YiCloud distributed Job, run the same wrapper on every replica:
+
+```bash
+bash <GPU-Bridge-mount>/gpu-bridge/start-yicloud.sh
+```
+
+The wrapper consumes YiCloud's `JOB_ID`, `NODE_RANK`, `NODE_COUNT`, and `MASTER_ADDR`; rank 0 becomes the coordinator and all other ranks become agents. It resolves `daemon.py` relative to the wrapper, so `GPU_BRIDGE_DIR` is not required.
 
 ## Idle workload
 

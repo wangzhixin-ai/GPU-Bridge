@@ -10,7 +10,16 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
+
+from cluster_runtime import (
+    ClusterAgent,
+    ClusterCoordinator,
+    ClusterPaths,
+    default_advertise_address,
+    discover_gpu_slots,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 TASKS_DIR = BASE_DIR / "tasks"
@@ -317,7 +326,14 @@ def execute_task(task_dir, meta, node_id):
         append_history(meta, exit_code)
 
 
-def monitor_loop(node_id, monitor_file):
+def monitor_loop(
+    node_id,
+    monitor_file,
+    cluster_id=None,
+    session_id=None,
+    advertise_address=None,
+    gpu_slots=None,
+):
     """Periodically collect system/GPU stats and write monitor.json."""
     while running:
         try:
@@ -329,11 +345,18 @@ def monitor_loop(node_id, monitor_file):
                 "running_tasks": [],
                 "idle_workload_running": idle_running(),
             }
+            if cluster_id:
+                snapshot.update({
+                    "cluster_id": cluster_id,
+                    "session_id": session_id,
+                    "address": advertise_address,
+                    "gpu_slots": gpu_slots or [],
+                })
 
             # GPU info
             try:
                 result = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                    ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
                      "--format=csv,noheader,nounits"],
                     capture_output=True, text=True, timeout=10,
                 )
@@ -342,14 +365,15 @@ def monitor_loop(node_id, monitor_file):
                         if not line.strip():
                             continue
                         parts = [p.strip() for p in line.split(",")]
-                        if len(parts) >= 6:
+                        if len(parts) >= 7:
                             snapshot["gpus"].append({
                                 "index": int(parts[0]),
-                                "name": parts[1],
-                                "memory_used_mb": int(parts[2]),
-                                "memory_total_mb": int(parts[3]),
-                                "utilization_pct": int(parts[4]),
-                                "temperature_c": int(parts[5]),
+                                "uuid": parts[1],
+                                "name": parts[2],
+                                "memory_used_mb": int(parts[3]),
+                                "memory_total_mb": int(parts[4]),
+                                "utilization_pct": int(parts[5]),
+                                "temperature_c": int(parts[6]),
                             })
             except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
                 pass
@@ -380,7 +404,7 @@ def monitor_loop(node_id, monitor_file):
                 snapshot["running_tasks"] = list(active_processes.keys())
 
             # Atomic write
-            tmp = monitor_file.parent / "monitor.json.tmp"
+            tmp = monitor_file.parent / f".monitor.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w") as f:
                 json.dump(snapshot, f, indent=2)
             tmp.rename(monitor_file)
@@ -395,6 +419,10 @@ def monitor_loop(node_id, monitor_file):
 
 
 def accepts_task(meta, node_id, accept_untargeted):
+    # Allocation-cluster tasks are exclusively scheduled by
+    # ClusterCoordinator, never by a compatibility daemon.
+    if meta.get("cluster_id") or meta.get("gpu_count"):
+        return False
     target_node = meta.get("target_node")
     if target_node:
         return target_node == node_id
@@ -419,6 +447,12 @@ def parse_args():
     parser = argparse.ArgumentParser(description="GPU-Bridge daemon")
     parser.add_argument("--max-workers", type=int, default=MAX_WORKERS)
     parser.add_argument("--node-id", default=os.environ.get("GPU_BRIDGE_NODE_ID", "default"))
+    parser.add_argument("--cluster-id", default=os.environ.get("GPU_BRIDGE_CLUSTER_ID"), help="Join a multi-node allocation")
+    parser.add_argument("--coordinator", action="store_true", help="Schedule cluster tasks from this node")
+    parser.add_argument("--advertise-address", default=os.environ.get("GPU_BRIDGE_ADVERTISE_ADDRESS"), help="Address other nodes use for distributed rendezvous")
+    parser.add_argument("--master-port", type=int, default=int(os.environ.get("GPU_BRIDGE_MASTER_PORT", "29500")))
+    parser.add_argument("--gpu-slots", default=os.environ.get("GPU_BRIDGE_GPU_SLOTS"), help="Comma-separated allocated GPU IDs; defaults to CUDA_VISIBLE_DEVICES")
+    parser.add_argument("--node-ttl", type=int, default=30, help="Seconds before a cluster node is considered offline")
     parser.add_argument("--accept-untargeted", action="store_true", help="Also run tasks without target_node")
     parser.add_argument("--idle-command", default=os.environ.get("GPU_BRIDGE_IDLE_COMMAND"), help="Shell command to run while this node has no accepted tasks")
     parser.add_argument("--idle-gpu-burn", action="store_true", help="Use built-in PyTorch CUDA matmul loop as the idle command")
@@ -427,8 +461,8 @@ def parse_args():
     return parser.parse_args()
 
 
-def stop_daemon(node_id):
-    pid_file = node_pid_file(node_id)
+def stop_daemon(node_id, pid_file=None):
+    pid_file = pid_file or node_pid_file(node_id)
     if not pid_file.exists() and node_id == "default" and LEGACY_PID_FILE.exists():
         pid_file = LEGACY_PID_FILE
     if not pid_file.exists():
@@ -446,13 +480,34 @@ def stop_daemon(node_id):
 def main():
     args = parse_args()
     node_id = validate_node_id(args.node_id)
+    cluster_id = validate_node_id(args.cluster_id) if args.cluster_id else None
+    if args.coordinator and not cluster_id:
+        raise ValueError("--coordinator requires --cluster-id")
+    if cluster_id and node_id == "default":
+        raise ValueError("cluster mode requires a unique --node-id")
     accept_untargeted = args.accept_untargeted or node_id == "default"
-    pid_file = node_pid_file(node_id)
-    monitor_file = node_monitor_file(node_id)
+    if cluster_id:
+        cluster_paths = ClusterPaths(BASE_DIR, cluster_id)
+        runtime_node_dir = cluster_paths.nodes / node_id
+        pid_file = runtime_node_dir / "daemon.pid"
+        monitor_file = runtime_node_dir / "monitor.json"
+    else:
+        pid_file = node_pid_file(node_id)
+        monitor_file = node_monitor_file(node_id)
 
     if args.stop:
-        stop_daemon(node_id)
+        stop_daemon(node_id, pid_file)
         return
+
+    if cluster_id and monitor_file.exists():
+        try:
+            monitor_age = time.time() - monitor_file.stat().st_mtime
+        except OSError:
+            monitor_age = args.node_ttl + 1
+        if monitor_age <= args.node_ttl:
+            raise RuntimeError(
+                f"node {node_id!r} already has a fresh heartbeat in cluster {cluster_id!r}"
+            )
 
     idle_command = args.idle_command
     if args.idle_gpu_burn and not idle_command:
@@ -467,39 +522,78 @@ def main():
     pid_file.write_text(str(os.getpid()))
 
     print(
-        f"Daemon started (node_id={node_id}, PID {os.getpid()}, "
+        f"Daemon started (node_id={node_id}, cluster_id={cluster_id or '-'}, PID {os.getpid()}, "
         f"max_workers={args.max_workers}, accept_untargeted={accept_untargeted}, "
         f"idle_command={'enabled' if idle_command else 'disabled'})"
     )
 
+    session_id = uuid.uuid4().hex
+    advertise_address = args.advertise_address or default_advertise_address()
+    gpu_slots = discover_gpu_slots(args.gpu_slots) if cluster_id else None
+
     # Start monitor thread
-    monitor_thread = threading.Thread(target=monitor_loop, args=(node_id, monitor_file), daemon=True)
+    monitor_thread = threading.Thread(
+        target=monitor_loop,
+        args=(node_id, monitor_file, cluster_id, session_id, advertise_address, gpu_slots),
+        daemon=True,
+    )
     monitor_thread.start()
 
     workers = []
+    cluster_agent = None
+    coordinator = None
+    if cluster_id:
+        cluster_agent = ClusterAgent(
+            BASE_DIR,
+            cluster_id,
+            node_id,
+            active_processes,
+            lock,
+            session_id,
+        )
+        if args.coordinator:
+            coordinator = ClusterCoordinator(
+                BASE_DIR,
+                cluster_id,
+                node_id,
+                advertise_address,
+                args.master_port,
+                args.node_ttl,
+            )
 
     try:
         while running:
-            # Clean finished threads
-            workers = [t for t in workers if t.is_alive()]
+            if cluster_id:
+                cluster_agent.poll()
+                if coordinator:
+                    coordinator.poll()
+                if cluster_agent.busy:
+                    stop_idle_workload()
+                elif idle_command:
+                    start_idle_workload(idle_command, args.idle_workdir, node_id)
+            else:
+                # Clean finished threads
+                workers = [t for t in workers if t.is_alive()]
 
-            pending = get_pending_tasks(node_id, accept_untargeted)
-            if workers or pending:
-                stop_idle_workload()
-            elif idle_command:
-                start_idle_workload(idle_command, args.idle_workdir, node_id)
+                pending = get_pending_tasks(node_id, accept_untargeted)
+                if workers or pending:
+                    stop_idle_workload()
+                elif idle_command:
+                    start_idle_workload(idle_command, args.idle_workdir, node_id)
 
-            if len(workers) < args.max_workers:
-                for task_dir, meta in pending:
-                    if len(workers) >= args.max_workers:
-                        break
-                    t = threading.Thread(target=execute_task, args=(task_dir, meta, node_id), daemon=True)
-                    t.start()
-                    workers.append(t)
+                if len(workers) < args.max_workers:
+                    for task_dir, meta in pending:
+                        if len(workers) >= args.max_workers:
+                            break
+                        t = threading.Thread(target=execute_task, args=(task_dir, meta, node_id), daemon=True)
+                        t.start()
+                        workers.append(t)
 
             time.sleep(POLL_INTERVAL)
     finally:
         print("Daemon shutting down...")
+        if cluster_agent:
+            cluster_agent.stop()
         stop_idle_workload()
         with lock:
             for proc in active_processes.values():

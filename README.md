@@ -11,6 +11,10 @@
 
 两者通过共享文件系统（`gpu-bridge/tasks/`）中的 JSON 文件进行通信，无需网络连接。
 
+对于由外部平台一次性分配的多机多卡资源，GPU-Bridge 还支持 allocation cluster：一个
+Coordinator 负责全局调度，每台机器运行一个 Agent。同一个 cluster 同时只执行一个用户
+任务，任务可以申请 allocation 中任意数量的 GPU。
+
 ## 快速开始
 
 ### 1. 启动守护进程（在目标 GPU 机器上）
@@ -148,9 +152,88 @@ GPU_BRIDGE_IDLE_COMMAND="python3 /path/to/idle_gpu.py" python gpu-bridge/daemon.
 - idle 日志写入 `gpu-bridge/nodes/<node_id>/idle.log`。
 - `client.py monitor` 会显示 `Idle workload: running/stopped`，JSON 中对应 `idle_workload_running`。
 
-## 多机器执行
+## 多机多卡资源池（推荐）
 
-如果两台 GPU 机器共享同一个 `GPU-Bridge` 目录，不要直接启动两个未区分身份的 daemon。应给每台机器指定唯一 `node_id`，并直接把设备、镜像/运行环境等 label 写进 `node_id`，然后提交任务时用 `--target` 指定目标机器。agent 选择机器时只需要匹配 `node_id` 中的 label，不需要额外维护一套机器能力表。
+假设外部平台分配了 8 台机器、每台 8 张卡。平台应在每台机器上启动一个 daemon，并让
+其中一台担任 Coordinator。所有进程必须访问同一个 GPU-Bridge 共享目录。
+
+```bash
+# node-0：Coordinator 同时也是本机 Agent
+python gpu-bridge/daemon.py \
+  --cluster-id=allocation-123 \
+  --node-id=node-0 \
+  --coordinator \
+  --advertise-address=node-0
+
+# node-1 ... node-7：普通 Agent
+python gpu-bridge/daemon.py \
+  --cluster-id=allocation-123 \
+  --node-id=node-1 \
+  --advertise-address=node-1
+```
+
+daemon 优先使用启动环境中的 `CUDA_VISIBLE_DEVICES` 作为本节点的 GPU 资源池。因此，在
+容器或调度系统的 allocation 内启动时，不会使用 allocation 之外的 GPU。也可以显式传入
+`--gpu-slots=GPU-xxx,GPU-yyy`。
+
+提交一个 32 卡任务：
+
+```bash
+python gpu-bridge/client.py run \
+  "python train.py" \
+  --cluster allocation-123 \
+  --gpus 32 \
+  --launcher distributed \
+  --timeout 86400 \
+  -f
+```
+
+同一个 cluster 同时只运行一个任务，其他任务保持 `pending`。任务会紧凑地使用节点，例
+如在 8 卡节点上申请 20 卡时，placement 为 `8 + 8 + 4`。
+
+### Launcher 模式
+
+- `distributed`（默认）：每张 GPU 启动一个命令进程，并设置 `MASTER_ADDR`、
+  `MASTER_PORT`、`WORLD_SIZE`、`RANK`、`LOCAL_RANK`、`LOCAL_WORLD_SIZE`。适合使用
+  `torch.distributed.init_process_group(env://)` 的训练程序。
+- `single`：命令只启动一次，申请的 GPU 必须能全部放在同一台机器上。进程通过
+  `CUDA_VISIBLE_DEVICES` 看到这些 GPU。
+- `per-node`：每个被选中的节点启动一次命令，适合由用户命令继续启动本机 worker 的
+  Megatron、DeepSpeed 等启动方式。
+
+查看 cluster 节点和取消任务：
+
+```bash
+python gpu-bridge/client.py monitor --cluster allocation-123
+python gpu-bridge/client.py list --cluster allocation-123
+python gpu-bridge/client.py cancel <task_id> --wait
+```
+
+`--advertise-address` 必须是其他训练节点可访问的地址。共享文件系统负责 Bridge 控制消息，
+但多节点训练本身仍需要节点间网络可达。
+
+### YiCloud 启动
+
+YiCloud 多机任务会在每个节点执行相同的启动命令，并注入 `JOB_ID`、`NODE_RANK`、
+`NODE_COUNT`、`MASTER_ADDR` 和 `PROC_PER_NODE`。仓库提供了启动包装器，任务命令只需：
+
+```bash
+bash <GPU-Bridge挂载目录>/gpu-bridge/start-yicloud.sh
+```
+
+不需要设置 `GPU_BRIDGE_DIR`，脚本会根据自身位置找到 `daemon.py`。它自动把
+`NODE_RANK=0` 配置为 Coordinator，其他节点配置为 Agent；所有节点使用 `JOB_ID` 作为
+共同的 cluster id，并使用 `node-<NODE_RANK>` 作为唯一 node id。
+
+可选环境变量：
+
+- `GPU_BRIDGE_DAEMON_TIMEOUT_SECONDS`：为 daemon 设置正整数秒级时限；默认不限制。
+- `GPU_BRIDGE_PYTHON`：Python 可执行文件，默认 `python3`。
+- `GPU_BRIDGE_CLUSTER_ID`、`GPU_BRIDGE_NODE_ID`、`GPU_BRIDGE_ADVERTISE_ADDRESS`：覆盖自动值。
+
+## 指定机器执行（兼容模式）
+
+如果任务只需要在一台指定机器上执行，也可以继续使用原来的静态路由模式。应给每台机器指定唯一 `node_id`，提交任务时用 `--target` 指定目标机器。
 
 推荐命名格式：`<machine>-<device>-<runtime>`，例如 `gpu-a-h200-megatron`、`gpu-b-h100-vllm`。需要多个 label 时继续追加即可，例如 `gpu-a-h200-megatron-torch24`。
 
@@ -221,7 +304,7 @@ python gpu-bridge/client.py monitor --json
 
 ## 历史记录
 
-所有执行完的任务（包括成功、失败、取消的）都会记录到 `logs/history.jsonl`，不受 `clean` 影响。
+所有执行完的任务（包括成功、失败、取消的）都会保存在 `logs/` 中，不受 `clean` 影响。兼容模式写入 `logs/history.jsonl`，allocation cluster 按任务写入 `logs/history/<task_id>.json`；`client.py history` 会合并显示两者。
 
 ```bash
 # 查看全部历史
@@ -250,14 +333,22 @@ gpu-bridge/
 │       └── output.log     # 合并的标准输出+标准错误
 ├── logs/              # 持久日志（clean 不删除）
 │   ├── history.jsonl      # 所有任务的执行记录
+│   ├── history/<task_id>.json # allocation cluster 历史记录
 │   └── <task_id>/
-│       └── output.log     # 输出日志副本
+│       ├── output.log     # 兼容模式输出日志副本
+│       └── nodes/<node_id>/<rank>.log # cluster 分节点/rank 日志
 ├── nodes/             # 多机器 daemon 运行时状态
 │   └── <node_id>/
 │       ├── monitor.json   # 该机器状态快照
 │       └── daemon.pid     # 该机器守护进程 PID
 ├── monitor.json       # 旧版/兼容机器状态快照
-└── daemon.pid         # 旧版/兼容守护进程 PID 文件
+├── daemon.pid         # 旧版/兼容守护进程 PID 文件
+└── clusters/          # allocation cluster 控制状态
+    └── <cluster_id>/
+        ├── active.json
+        ├── assignments/<node_id>/
+        ├── results/<task_id>/<attempt_id>/
+        └── nodes/<node_id>/monitor.json
 ```
 
 ## 任务状态流转
@@ -267,6 +358,8 @@ pending → running → done      （正常完成，exit_code=0）
 pending → running → failed    （执行失败，exit_code≠0）
 pending → running → cancelled （用户取消，exit_code=-15）
 ```
+
+allocation cluster 在 `pending` 和 `running` 之间还会短暂进入 `preparing` 状态。
 
 ## 注意事项
 
