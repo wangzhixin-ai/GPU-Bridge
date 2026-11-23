@@ -17,6 +17,7 @@ from cluster_runtime import (
     ClusterAgent,
     ClusterCoordinator,
     ClusterPaths,
+    atomic_write_json,
     default_advertise_address,
     discover_gpu_slots,
 )
@@ -478,6 +479,7 @@ def stop_daemon(node_id, pid_file=None):
 
 
 def main():
+    global running
     args = parse_args()
     node_id = validate_node_id(args.node_id)
     cluster_id = validate_node_id(args.cluster_id) if args.cluster_id else None
@@ -542,7 +544,10 @@ def main():
     workers = []
     cluster_agent = None
     coordinator = None
+    shutdown_ack = None
     if cluster_id:
+        allocation_id = os.environ.get("JOB_ID") or None
+        node_count = os.environ.get("NODE_COUNT") if allocation_id else None
         cluster_agent = ClusterAgent(
             BASE_DIR,
             cluster_id,
@@ -559,11 +564,17 @@ def main():
                 advertise_address,
                 args.master_port,
                 args.node_ttl,
+                allocation_id=allocation_id,
+                expected_nodes=int(node_count) if node_count else None,
             )
+            allocation_id = coordinator.allocation_id
 
     try:
         while running:
             if cluster_id:
+                shutdown_ack = cluster_agent.shutdown_ack_path(allocation_id)
+                if shutdown_ack:
+                    break
                 cluster_agent.poll()
                 if coordinator:
                     coordinator.poll()
@@ -591,6 +602,7 @@ def main():
 
             time.sleep(POLL_INTERVAL)
     finally:
+        running = False
         print("Daemon shutting down...")
         if cluster_agent:
             cluster_agent.stop()
@@ -598,8 +610,11 @@ def main():
         with lock:
             for proc in active_processes.values():
                 kill_process_group(proc)
+        monitor_thread.join()
         pid_file.unlink(missing_ok=True)
         monitor_file.unlink(missing_ok=True)
+        if shutdown_ack:
+            atomic_write_json(shutdown_ack, {"session_id": session_id})
         print("Daemon stopped.")
 
 

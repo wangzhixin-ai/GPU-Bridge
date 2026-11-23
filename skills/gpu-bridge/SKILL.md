@@ -25,6 +25,7 @@ All commands: `python gpu-bridge/client.py <subcommand> [args]`
 | `logs` | `logs <task_id> [-f]` | View task output |
 | `list` | `list [-s status] [-N node]` | List tasks |
 | `cancel` | `cancel <task_id> [--wait]` | Cancel a task |
+| `shutdown` | `shutdown --cluster <id> [--wait] [--timeout seconds]` | Drain an allocation and stop its daemons |
 | `clean` | `clean [-a]` | Remove finished tasks from tasks/ |
 | `monitor` | `monitor [-N node] [--all] [--include-stale] [--ttl sec] [-f] [--json]` | Show GPU/system status |
 | `history` | `history [-n N] [-s status] [-N node] [--json]` | View execution history |
@@ -59,6 +60,14 @@ bash <GPU-Bridge-mount>/gpu-bridge/start-yicloud.sh
 ```
 
 The wrapper consumes YiCloud's `JOB_ID`, `NODE_RANK`, `NODE_COUNT`, and `MASTER_ADDR`; rank 0 becomes the coordinator and all other ranks become agents. It resolves `daemon.py` relative to the wrapper, so `GPU_BRIDGE_DIR` is not required.
+
+When finished with an allocation assigned to your workflow, release it from the submitting client using the same cluster ID:
+
+```bash
+python3 gpu-bridge/client.py shutdown --cluster "$CLUSTER_ID" --wait
+```
+
+The cluster closes submissions, drains accepted work, then exits on every node. For an agent running inside the final Bridge task, invoke `python3 gpu-bridge/client.py shutdown` and exit the task. The client uses the inherited `GPU_BRIDGE_CLUSTER_ID`. Use `--wait` from outside the allocation's tasks. Waiting defaults to 120 seconds. On timeout the request stays active and retrying is safe. Success with `--wait` confirms daemon acknowledgements. YiCloud reclaims the allocation after its foreground replicas exit.
 
 ## Idle workload
 

@@ -98,6 +98,10 @@ list [-s status] [-N node_id]
 - `-N / --target`: Filter by target daemon node id.
 Status values: `pending`, `running`, `done`, `failed`, `cancelled`
 
+### shutdown
+
+When finished with an allocation dedicated to the workflow, run `shutdown --cluster <cluster_id> --wait` directly from the submitting client. The cluster drains accepted tasks and all daemons exit. With the YiCloud launcher this ends the foreground replicas so the platform can reclaim their GPUs. A wait timeout leaves the request active.
+
 ### cancel
 Cancel a running or pending task.
 ```

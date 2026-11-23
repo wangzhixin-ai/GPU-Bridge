@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from cluster_runtime import ClusterPaths, read_json
+
 BASE_DIR = Path(__file__).resolve().parent
 TASKS_DIR = BASE_DIR / "tasks"
 LOGS_DIR = BASE_DIR / "logs"
@@ -78,6 +80,18 @@ def annotate_monitor(data, ttl, path):
 
 
 def create_task(meta, script_content=None, files_to_sync=None):
+    if meta.get("cluster_id"):
+        paths = ClusterPaths(BASE_DIR, meta["cluster_id"])
+        with paths.submission_lock():
+            leader = read_json(paths.coordinator) or {}
+            allocation_id = leader.get("allocation_id")
+            if allocation_id and (paths.shutdown_dir(allocation_id) / "requested").exists():
+                raise SystemExit(f"Cluster {paths.cluster_id} is shutting down. Task not submitted.")
+            return _write_task(meta, script_content, files_to_sync)
+    return _write_task(meta, script_content, files_to_sync)
+
+
+def _write_task(meta, script_content, files_to_sync):
     task_id = meta["id"]
     task_dir = TASKS_DIR / task_id
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -361,6 +375,48 @@ def cmd_cancel(args):
             time.sleep(0.5)
 
 
+def cmd_shutdown(args: argparse.Namespace) -> None:
+    cluster_id = validate_node_id(args.cluster)
+    if not cluster_id:
+        raise SystemExit("Specify --cluster or set GPU_BRIDGE_CLUSTER_ID.")
+    in_target_task = os.environ.get("GPU_BRIDGE_TASK_ID") and os.environ.get("GPU_BRIDGE_CLUSTER_ID") == cluster_id
+    if args.wait and in_target_task:
+        raise SystemExit("This task belongs to the cluster being drained. Run shutdown without --wait, then exit.")
+    paths = ClusterPaths(BASE_DIR, cluster_id)
+    if not paths.coordinator.is_file():
+        raise SystemExit(f"No coordinator found for cluster {cluster_id}.")
+    with paths.submission_lock():
+        leader = read_json(paths.coordinator) or {}
+        if not leader.get("allocation_id"):
+            raise SystemExit("Coordinator does not advertise shutdown support. Start the allocation with updated daemons.")
+        control = paths.shutdown_dir(leader["allocation_id"])
+        requested = control / "requested"
+        if not requested.exists():
+            age = monitor_age_seconds(paths.nodes / leader["node_id"] / "monitor.json")
+            leader_age = monitor_age_seconds(paths.coordinator)
+            if all(value is None or value > DEFAULT_MONITOR_TTL for value in (age, leader_age)):
+                raise SystemExit(f"No recent coordinator heartbeat for cluster {cluster_id}.")
+            control.mkdir(parents=True, exist_ok=True)
+            requested.touch()
+    print(f"Shutdown requested for cluster {cluster_id}. Accepted tasks will drain.", flush=True)
+    if not args.wait:
+        return
+
+    deadline = time.monotonic() + args.timeout
+    while True:
+        release = read_json(control / "release.json")
+        if release:
+            stopped = {path.stem for path in (control / "stopped").glob("*.json")}
+            expected_nodes = leader.get("expected_nodes")
+            known_nodes = set(release["sessions"]) | {leader["node_id"]}
+            if known_nodes <= stopped and len(stopped) >= (expected_nodes or 0):
+                print(f"Cluster {cluster_id}: {len(stopped)} daemon(s) acknowledged shutdown.")
+                return
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"Timed out waiting for cluster {cluster_id} to shut down. The request remains active.")
+        time.sleep(0.5)
+
+
 def cmd_clean(args):
     if not TASKS_DIR.exists():
         return
@@ -640,6 +696,13 @@ def main():
     p_cancel.add_argument("task_id")
     p_cancel.add_argument("--wait", action="store_true", help="Wait for task to fully terminate")
     p_cancel.set_defaults(func=cmd_cancel)
+
+    p_shutdown = sub.add_parser("shutdown", help="Drain and stop an allocation cluster")
+    p_shutdown.add_argument("--cluster", default=os.environ.get("GPU_BRIDGE_CLUSTER_ID"),
+                            help="Exact cluster ID (default: GPU_BRIDGE_CLUSTER_ID)")
+    p_shutdown.add_argument("--wait", action="store_true", help="Wait for daemon shutdown acknowledgements")
+    p_shutdown.add_argument("--timeout", type=positive_int, default=120, help="Maximum wait in seconds (default: 120)")
+    p_shutdown.set_defaults(func=cmd_shutdown)
 
     p_clean = sub.add_parser("clean", help="Remove completed tasks (tasks/ only, logs/ preserved)")
     p_clean.add_argument("--all", "-a", action="store_true")

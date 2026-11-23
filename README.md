@@ -231,6 +231,22 @@ bash <GPU-Bridge挂载目录>/gpu-bridge/start-yicloud.sh
 - `GPU_BRIDGE_PYTHON`：Python 可执行文件，默认 `python3`。
 - `GPU_BRIDGE_CLUSTER_ID`、`GPU_BRIDGE_NODE_ID`、`GPU_BRIDGE_ADVERTISE_ADDRESS`：覆盖自动值。
 
+### 用完后关闭整个集群
+
+Agent 从能访问共享目录的客户端执行下面的命令。`--cluster` 使用提交任务时的集群 ID，仪电默认使用 Job ID。
+
+```bash
+python3 gpu-bridge/client.py shutdown --cluster "$CLUSTER_ID" --wait
+```
+
+请求一经接收，客户端会拒绝向该集群提交新任务。Coordinator 会继续调度已经排队的任务，等它们和运行中的任务都结束后，各节点清理空闲负载并退出。如果队列中有无法调度的任务，可用 `list --cluster` 查出任务 ID，再用 `cancel` 取消。
+
+省略 `--wait` 时，命令在发出请求后返回。`--wait` 默认最多等 120 秒，可用 `--timeout 秒数` 调整。超时返回非零，关停请求继续有效，重复执行同一命令可继续等待。
+
+如果 agent 本身运行在 Bridge 提交的最后一个任务里，直接执行 `python3 gpu-bridge/client.py shutdown`，然后正常结束任务。命令会从 `GPU_BRIDGE_CLUSTER_ID` 取得自己的集群 ID。带 `--wait` 的命令应在集群外执行。
+
+仪电 Job 以 `start-yicloud.sh` 为前台入口时，每个副本会随 daemon 正常退出，平台随后结束 Job 并回收资源。`--wait` 成功表示所有预期副本都已回报退出清理完成，平台回收进度可在 Job 详情中查看。所有节点需在启动时加载支持 `shutdown` 的 daemon。
+
 ## 指定机器执行（兼容模式）
 
 如果任务只需要在一台指定机器上执行，也可以继续使用原来的静态路由模式。应给每台机器指定唯一 `node_id`，提交任务时用 `--target` 指定目标机器。

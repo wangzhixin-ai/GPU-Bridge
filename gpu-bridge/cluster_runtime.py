@@ -15,6 +15,8 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -165,6 +167,26 @@ class ClusterPaths:
     def abort_request(self, task_id, attempt_id):
         return self.tasks / task_id / f"abort.{attempt_id}.request"
 
+    def shutdown_dir(self, allocation_id: str) -> Path:
+        if not allocation_id or allocation_id in {".", ".."} or "/" in allocation_id or "\\" in allocation_id:
+            raise ValueError("Invalid shutdown allocation ID")
+        return self.root / "shutdown" / allocation_id
+
+    @contextmanager
+    def submission_lock(self) -> Iterator[None]:
+        """Order task publication and shutdown requests from concurrent clients."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with (self.root / "submission.lock").open("a+b") as lock_file:
+            # Lock the same first byte on shared mounts from POSIX and Windows.
+            lock_file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(lock_file, fcntl.LOCK_EX, 1)
+            yield
+
 
 class ClusterAgent:
     def __init__(
@@ -184,6 +206,26 @@ class ClusterAgent:
         self.session_id = session_id
         self.thread = None
         self.shutdown_requested = False
+        self.joined_allocation: str | None = None
+
+    def shutdown_ack_path(self, allocation_id: str | None) -> Path | None:
+        """Return where this daemon should acknowledge release after cleanup."""
+        fixed_allocation = allocation_id is not None
+        if not fixed_allocation:
+            leader = read_json(self.paths.coordinator) or {}
+            allocation_id = leader.get("allocation_id")
+        if not allocation_id:
+            return None
+        control = self.paths.shutdown_dir(allocation_id)
+        release = read_json(control / "release.json")
+        if release is None:
+            self.joined_allocation = allocation_id
+            return None
+        # Manual workers may start before a new coordinator reuses a cluster name.
+        if (fixed_allocation or self.joined_allocation == allocation_id
+                or (self.session_id and release["sessions"].get(self.node_id) == self.session_id)):
+            return control / "stopped" / f"{self.node_id}.json"
+        return None
 
     @property
     def busy(self):
@@ -220,6 +262,8 @@ class ClusterAgent:
 
     def stop(self):
         self.shutdown_requested = True
+        if self.thread:
+            self.thread.join()
 
     def _command_for(self, assignment):
         if assignment.get("task_type") == "python":
@@ -374,13 +418,19 @@ class ClusterAgent:
 
 
 class ClusterCoordinator:
-    def __init__(self, base_dir, cluster_id, node_id, master_addr, master_port, node_ttl=30):
+    def __init__(
+        self, base_dir, cluster_id, node_id, master_addr, master_port, node_ttl=30, *,
+        allocation_id: str | None = None, expected_nodes: int | None = None,
+    ):
         self.paths = ClusterPaths(base_dir, cluster_id)
         self.cluster_id = cluster_id
         self.node_id = node_id
         self.master_addr = master_addr
         self.master_port = master_port
         self.node_ttl = node_ttl
+        self.allocation_id = allocation_id or uuid.uuid4().hex
+        self.expected_nodes = expected_nodes
+        self.shutdown_dir = self.paths.shutdown_dir(self.allocation_id)
         self.active = read_json(self.paths.active)
 
     def heartbeat(self):
@@ -389,10 +439,12 @@ class ClusterCoordinator:
             "node_id": self.node_id,
             "address": self.master_addr,
             "pid": os.getpid(),
+            "allocation_id": self.allocation_id,
+            "expected_nodes": self.expected_nodes,
             "heartbeat_at": utc_timestamp(),
         })
 
-    def _online_nodes(self):
+    def _online_nodes(self, *, include_empty: bool = False):
         nodes_dir = self.paths.nodes
         nodes = []
         if not nodes_dir.exists():
@@ -407,7 +459,7 @@ class ClusterCoordinator:
             node = read_json(monitor_path)
             if not node or node.get("cluster_id") != self.cluster_id:
                 continue
-            if not node.get("gpu_slots"):
+            if not include_empty and not node.get("gpu_slots"):
                 continue
             nodes.append(node)
         return nodes
@@ -465,8 +517,16 @@ class ClusterCoordinator:
             pass
 
     def _schedule_next(self):
+        # Observe admission closing before scanning for the last accepted task.
+        closing = (self.shutdown_dir / "requested").exists()
         task_dir, meta = self._next_pending()
         if not meta:
+            if closing and not (self.shutdown_dir / "release.json").exists():
+                sessions = {
+                    node["node_id"]: node.get("session_id")
+                    for node in self._online_nodes(include_empty=True)
+                }
+                atomic_write_json(self.shutdown_dir / "release.json", {"sessions": sessions})
             return
         if not self._acquire_active_lock():
             return

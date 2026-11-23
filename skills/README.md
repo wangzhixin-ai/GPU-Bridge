@@ -89,6 +89,7 @@ Available subcommands:
 - `status <task_id>` — Show task details
 - `logs <task_id>` — View task output
 - `cancel <task_id>` — Cancel a task
+- `shutdown --cluster <cluster_id> --wait` — Release a dedicated allocation after the workflow finishes. Inside its final Bridge task, invoke `shutdown` and exit the task.
 - `monitor --all` — Show online GPU/system node statuses; stale nodes are hidden by default
 - daemon `--idle-gpu-burn` or `--idle-command <cmd>` — Run an idle GPU workload that is stopped before real tasks and restarted afterward
 - `wait --all` — Wait for all tasks to finish
